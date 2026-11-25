@@ -51,6 +51,7 @@ class DrawbotApp(tk.Tk):
         self.prompt_var = tk.StringVar(value="simple star")
         self.url_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="Type a prompt, then search or preview.")
+        self.search_status_var = tk.StringVar()
         self.mode_var = tk.StringVar(value="auto")
         self.no_builtins_var = tk.BooleanVar(value=False)
         self.countdown_var = tk.IntVar(value=5)
@@ -109,6 +110,9 @@ class DrawbotApp(tk.Tk):
         )
         ttk.Button(buttons, text="Preview", command=self.preview_selected, style="Action.TButton").grid(
             row=0, column=1, sticky="ew"
+        )
+        ttk.Label(prompt_box, textvariable=self.search_status_var, style="Subtle.TLabel", wraplength=280).grid(
+            row=2, column=0, sticky="w", pady=(6, 0)
         )
 
         url_box = ttk.LabelFrame(sidebar, text="Direct URL", padding=10)
@@ -199,11 +203,13 @@ class DrawbotApp(tk.Tk):
         self.search_generation += 1
         generation = self.search_generation
         self._set_busy("Searching candidates...")
+        self.search_status_var.set("Searching image providers...")
         self.candidates = []
         self.selected = None
         self.candidate_list.delete(0, tk.END)
         self._clear_images()
-        threading.Thread(target=self._search_worker, args=(prompt, generation), daemon=True).start()
+        use_builtins = not self.no_builtins_var.get()
+        threading.Thread(target=self._search_worker, args=(prompt, generation, use_builtins), daemon=True).start()
 
     def load_url(self) -> None:
         url = self.url_var.get().strip()
@@ -213,6 +219,7 @@ class DrawbotApp(tk.Tk):
         self.search_generation += 1
         generation = self.search_generation
         self._set_busy("Downloading URL...")
+        self.search_status_var.set("Downloading image...")
         self.candidates = []
         self.selected = None
         self.candidate_list.delete(0, tk.END)
@@ -235,10 +242,10 @@ class DrawbotApp(tk.Tk):
         except Exception as exc:
             self.events.put(("error", (generation, str(exc))))
 
-    def _search_worker(self, prompt: str, generation: int) -> None:
+    def _search_worker(self, prompt: str, generation: int, use_builtins: bool) -> None:
         try:
             found = 0
-            if not self.no_builtins_var.get():
+            if use_builtins:
                 built_in = bot.generate_builtin_prompt_image(prompt, self.downloads_dir)
                 if built_in:
                     self.events.put(
@@ -259,17 +266,13 @@ class DrawbotApp(tk.Tk):
                     )
                     found += 1
 
-            if found and not self.no_builtins_var.get():
-                self.events.put(("status", (generation, "Built-in candidate ready. Searching web candidates...")))
+            attempted_urls: set[str] = set()
 
-            session = requests.Session()
-            session.headers.update({"User-Agent": "sts2-drawbot/1.0"})
-            candidates = bot.collect_search_candidates(session, prompt)
-            skipped = 0
-            last_error: Exception | None = None
-            for candidate_index, (search_score, title, image_url, mime) in enumerate(candidates[:50]):
-                if found >= 10:
-                    break
+            def download(session, result) -> None:
+                nonlocal found
+                search_score, title, image_url, mime = result
+                candidate_index = len(attempted_urls)
+                attempted_urls.add(image_url)
                 try:
                     path, content_type = bot.download_candidate_image(
                         session,
@@ -277,6 +280,7 @@ class DrawbotApp(tk.Tk):
                         image_url,
                         self.downloads_dir,
                         candidate_index,
+                        timeout=8,
                     )
                     visual_score = bot.score_downloaded_image(path)
                     total_score = search_score + visual_score
@@ -296,19 +300,34 @@ class DrawbotApp(tk.Tk):
                         )
                     )
                     found += 1
-                    self.events.put(("status", (generation, f"Loaded {found} candidate(s)...")))
                     print(f"Candidate: {title} score={total_score:.1f}")
                 except Exception as exc:
-                    skipped += 1
-                    last_error = exc
-                    continue
+                    print(f"Candidate {title!r} skipped: {exc}")
 
-            if found:
-                self.events.put(("search_done", (generation, found)))
-            else:
-                raise RuntimeError(
-                    f"Could not download any search result for {prompt!r} after skipping {skipped} blocked results: {last_error}"
-                )
+            headers = {"User-Agent": "sts2-drawbot/1.0"}
+            candidates = []
+            with requests.Session() as session:
+                session.headers.update(headers)
+                for batch in bot.iter_search_candidate_batches(prompt, headers):
+                    candidates.extend(batch)
+                    if not found and batch:
+                        self.events.put(("search_status", (generation, "Downloading first candidate...")))
+                        for result in sorted(batch, key=lambda item: item[0], reverse=True)[:3]:
+                            if result[2] not in attempted_urls:
+                                download(session, result)
+                            if found:
+                                break
+
+                if not found and candidates:
+                    self.events.put(("search_status", (generation, "Downloading image candidates...")))
+                candidates.sort(key=lambda item: item[0], reverse=True)
+                for result in candidates:
+                    if found >= 10 or len(attempted_urls) >= 50:
+                        break
+                    if result[2] not in attempted_urls:
+                        download(session, result)
+
+            self.events.put(("search_done", (generation, found)))
         except Exception as exc:
             self.events.put(("error", (generation, str(exc))))
 
@@ -506,10 +525,12 @@ class DrawbotApp(tk.Tk):
                     if generation != self.search_generation:
                         continue
                     self._add_candidate(candidate)
-                    self.progress_var.set(f"{len(self.candidates)} loaded")
+                    self.search_status_var.set(f"{len(self.candidates)} loaded. Looking for more...")
                     self.status_var.set(f"Loaded candidate: {candidate.title}")
                 elif event == "preview":
                     candidate = payload  # type: ignore[assignment]
+                    if candidate is not self.selected:
+                        continue
                     self.progress_var.set("")
                     self.status_var.set(f"Preview ready: {candidate.title}")
                     self._show_image(candidate.preview_path, self.preview_canvas, "preview")
@@ -518,7 +539,16 @@ class DrawbotApp(tk.Tk):
                     if generation != self.search_generation:
                         continue
                     self.progress_var.set("")
-                    self.status_var.set(f"Found {count} candidate(s).")
+                    if count:
+                        summary = f"Found {count} candidate(s)."
+                    else:
+                        summary = "No images could be loaded. Try another prompt or a direct URL."
+                    self.search_status_var.set(summary)
+                    self.status_var.set(summary)
+                elif event == "search_status":
+                    generation, status = payload  # type: ignore[misc]
+                    if generation == self.search_generation:
+                        self.search_status_var.set(status)
                 elif event == "status":
                     if isinstance(payload, tuple):
                         generation, text = payload
@@ -534,6 +564,7 @@ class DrawbotApp(tk.Tk):
                         if generation != self.search_generation:
                             continue
                         payload = text
+                        self.search_status_var.set("Could not load images.")
                     self.progress_var.set("")
                     self.status_var.set("Error")
                     messagebox.showerror("STS2 Drawbot", str(payload))

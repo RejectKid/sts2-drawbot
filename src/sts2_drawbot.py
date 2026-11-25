@@ -10,6 +10,7 @@ import sys
 import time
 import urllib.parse
 import math
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Iterable
 
@@ -128,6 +129,34 @@ def collect_search_candidates(session, prompt: str) -> list[tuple[int, str, str,
     return candidates
 
 
+def iter_search_candidate_batches(prompt: str, headers):
+    import requests
+
+    terms = prompt_terms(prompt)
+    providers = {
+        "Openverse": search_openverse_images,
+        "DuckDuckGo": lambda _session, query, terms: search_ddg_images(query, terms),
+        "Wikimedia Commons": search_commons_images,
+    }
+    if os.environ.get("GOOGLE_API_KEY") and os.environ.get("GOOGLE_CSE_ID"):
+        providers["Google Custom Search"] = search_google_custom_images
+
+    def search(provider):
+        with requests.Session() as session:
+            session.headers.update(headers)
+            return provider(session, prompt, terms)
+
+    with ThreadPoolExecutor(max_workers=len(providers)) as pool:
+        searches = {pool.submit(search, provider): name for name, provider in providers.items()}
+        for future in as_completed(searches):
+            try:
+                candidates = future.result()
+            except Exception as exc:
+                print(f"{searches[future]} search failed: {exc}")
+                candidates = []
+            yield candidates
+
+
 def download_ranked_candidates(
     session,
     prompt: str,
@@ -160,7 +189,9 @@ def download_ranked_candidates(
     raise RuntimeError(f"Could not download any search result for {prompt!r} after skipping {skipped} blocked results: {last_error}")
 
 
-def download_candidate_image(session, prompt: str, image_url: str, out_dir: Path, candidate_index: int = 0) -> tuple[Path, str]:
+def download_candidate_image(
+    session, prompt: str, image_url: str, out_dir: Path, candidate_index: int = 0, *, timeout: float = 30
+) -> tuple[Path, str]:
     parsed = urllib.parse.urlparse(image_url)
     ext = Path(parsed.path).suffix or ".jpg"
     if ext.lower() not in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg"}:
@@ -173,7 +204,7 @@ def download_candidate_image(session, prompt: str, image_url: str, out_dir: Path
     }
     if origin:
         headers["Referer"] = origin
-    img = session.get(image_url, timeout=30, headers=headers, allow_redirects=True)
+    img = session.get(image_url, timeout=timeout, headers=headers, allow_redirects=True)
     img.raise_for_status()
     content_type = img.headers.get("content-type", "unknown")
     if content_type != "unknown" and not content_type.startswith("image/") and "octet-stream" not in content_type:
