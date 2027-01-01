@@ -47,6 +47,8 @@ class DrawbotApp(tk.Tk):
         self.source_photo = None
         self.preview_photo = None
         self.can_draw = bot.is_windows()
+        self.draw_active = False
+        self.draw_decisions: queue.Queue[bool] = queue.Queue()
 
         self.prompt_var = tk.StringVar(value="simple star")
         self.url_var = tk.StringVar(value="")
@@ -163,18 +165,21 @@ class DrawbotApp(tk.Tk):
         self.draw_button.grid(
             row=0, column=0, sticky="ew"
         )
+        self.stop_button = ttk.Button(draw_box, text="Stop", command=lambda: self._continue_drawing(False))
+        self.stop_button.grid(row=0, column=1, padx=(6, 0))
+        self.stop_button.grid_remove()
         if not self.can_draw:
             self.draw_button.configure(state=tk.DISABLED)
         ttk.Label(
             draw_box,
             text=(
-                "During countdown, move your mouse to the first line. Press Esc to stop."
+                "During countdown, move your mouse to the first line. Press Esc to pause."
                 if self.can_draw
                 else "Search and preview work cross-platform. Drawing into Slay the Spire 2 is Windows-only."
             ),
             style="Subtle.TLabel",
             wraplength=300,
-        ).grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        ).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
 
         main = ttk.Frame(root)
         main.grid(row=1, column=1, sticky="nsew")
@@ -371,6 +376,8 @@ class DrawbotApp(tk.Tk):
             self.events.put(("error", str(exc)))
 
     def draw_selected(self) -> None:
+        if self.draw_active:
+            return
         if not self.can_draw:
             messagebox.showinfo(
                 "Windows required",
@@ -385,27 +392,48 @@ class DrawbotApp(tk.Tk):
             self.preview_selected()
             messagebox.showinfo("Preview first", "I am generating the preview. Press Draw again when it is ready.")
             return
+        try:
+            countdown = max(1, self.countdown_var.get())
+        except tk.TclError:
+            messagebox.showinfo("Countdown needed", "Enter a whole number of seconds for the countdown.")
+            return
         if not messagebox.askokcancel(
             "Draw into Slay the Spire 2",
             "Open the drawing UI, keep the game visible, then press OK.\n\n"
-            "Move your mouse to the first line during the countdown. Press Esc to stop.",
+            "Move your mouse to the first line during the countdown. Press Esc to pause.",
         ):
             return
+        self.draw_active = True
+        self.draw_button.configure(state=tk.DISABLED)
         self._set_busy("Drawing...")
-        threading.Thread(target=self._draw_worker, args=(candidate,), daemon=True).start()
+        threading.Thread(target=self._draw_worker, args=(candidate, countdown), daemon=True).start()
 
-    def _draw_worker(self, candidate: Candidate) -> None:
+    def _continue_drawing(self, resume: bool) -> None:
+        self.draw_button.configure(state=tk.DISABLED)
+        self.stop_button.grid_remove()
+        self.draw_decisions.put(resume)
+
+    def _draw_worker(self, candidate: Candidate, countdown: int) -> None:
+        def resume_drawing() -> None:
+            self.events.put(("draw_paused", None))
+            if not self.draw_decisions.get():
+                raise KeyboardInterrupt
+            for remaining in range(countdown, 0, -1):
+                self.events.put(("draw_status", f"Resuming in {remaining}... switch back to the game."))
+                time.sleep(1)
+            self.events.put(("draw_status", "Drawing... Press Esc to pause."))
+
         try:
             window = bot.find_game_window("slaythespire2.exe", "Slay the Spire 2")
             canvas = bot.default_canvas_for_window(window)
-            countdown = max(1, int(self.countdown_var.get()))
             for remaining in range(countdown, 0, -1):
-                self.events.put(("status", f"Drawing in {remaining}... move mouse to start point."))
+                self.events.put(("draw_status", f"Drawing in {remaining}... move mouse to start point."))
                 time.sleep(1)
             import pyautogui
 
             pos = pyautogui.position()
             anchor = bot.Point(pos.x, pos.y)
+            self.events.put(("draw_status", "Drawing... Press Esc to pause."))
             bot.draw_strokes(
                 candidate.strokes or [],
                 candidate.source_size or (1, 1),
@@ -417,11 +445,13 @@ class DrawbotApp(tk.Tk):
                 anchor_target=anchor,
                 fit_padding=35,
                 draw_scale=0.55,
+                on_pause=resume_drawing,
             )
-            self.events.put(("status", "Done drawing."))
+            self.events.put(("draw_finished", "Done drawing."))
         except KeyboardInterrupt:
-            self.events.put(("status", "Drawing stopped."))
+            self.events.put(("draw_finished", "Drawing stopped."))
         except Exception as exc:
+            self.events.put(("draw_finished", "Drawing stopped."))
             self.events.put(("error", str(exc)))
 
     def _choose_image(self) -> None:
@@ -549,15 +579,21 @@ class DrawbotApp(tk.Tk):
                     generation, status = payload  # type: ignore[misc]
                     if generation == self.search_generation:
                         self.search_status_var.set(status)
-                elif event == "status":
-                    if isinstance(payload, tuple):
-                        generation, text = payload
-                        if generation != self.search_generation:
-                            continue
-                        self.status_var.set(str(text))
-                    else:
-                        self.progress_var.set("")
-                        self.status_var.set(str(payload))
+                elif event == "draw_status":
+                    self.status_var.set(str(payload))
+                elif event == "draw_paused":
+                    self.progress_var.set("")
+                    self.status_var.set("Drawing paused. You can leave the cursor anywhere.")
+                    self.draw_button.configure(
+                        text="Resume Drawing", command=lambda: self._continue_drawing(True), state=tk.NORMAL
+                    )
+                    self.stop_button.grid()
+                elif event == "draw_finished":
+                    self.draw_active = False
+                    self.draw_button.configure(text="Draw Selected", command=self.draw_selected, state=tk.NORMAL)
+                    self.stop_button.grid_remove()
+                    self.progress_var.set("")
+                    self.status_var.set(str(payload))
                 elif event == "error":
                     if isinstance(payload, tuple):
                         generation, text = payload
