@@ -7,11 +7,15 @@ import tkinter as tk
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from typing import TYPE_CHECKING
 
 import requests
 from PIL import Image, ImageTk
 
 import sts2_drawbot as bot
+
+if TYPE_CHECKING:
+    from velopack import UpdateInfo, UpdateManager
 
 
 @dataclass
@@ -28,17 +32,17 @@ class Candidate:
 
 
 class DrawbotApp(tk.Tk):
-    def __init__(self) -> None:
+    def __init__(self, data_dir: Path | None = None, update_manager: UpdateManager | None = None) -> None:
         super().__init__()
         self.title("STS2 Drawbot")
         self.geometry("1180x760")
         self.minsize(980, 640)
 
-        self.root_dir = bot.project_root()
+        self.root_dir = data_dir if data_dir is not None else bot.project_root()
         self.downloads_dir = self.root_dir / "downloads"
         self.previews_dir = self.root_dir / "previews"
-        self.downloads_dir.mkdir(exist_ok=True)
-        self.previews_dir.mkdir(exist_ok=True)
+        self.downloads_dir.mkdir(parents=True, exist_ok=True)
+        self.previews_dir.mkdir(parents=True, exist_ok=True)
 
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.candidates: list[Candidate] = []
@@ -49,6 +53,8 @@ class DrawbotApp(tk.Tk):
         self.can_draw = bot.is_windows()
         self.draw_active = False
         self.draw_decisions: queue.Queue[bool] = queue.Queue()
+        self.update_manager = update_manager
+        self.update_installing = False
 
         self.prompt_var = tk.StringVar(value="simple star")
         self.url_var = tk.StringVar(value="")
@@ -62,6 +68,8 @@ class DrawbotApp(tk.Tk):
         self._build_style()
         self._build_layout()
         self.after(100, self._poll_events)
+        if self.update_manager is not None:
+            self.after(750, self._check_for_updates)
 
     def _build_style(self) -> None:
         style = ttk.Style(self)
@@ -92,6 +100,9 @@ class DrawbotApp(tk.Tk):
         controls.grid(row=0, column=1, rowspan=2, sticky="e")
         ttk.Button(controls, text="Open Image", command=self._choose_image).grid(row=0, column=0, padx=(0, 8))
         ttk.Button(controls, text="Advanced Help", command=self._show_advanced_help).grid(row=0, column=1)
+        if self.update_manager is not None:
+            self.update_button = ttk.Button(controls, text="Check for Updates", command=lambda: self._check_for_updates(True))
+            self.update_button.grid(row=0, column=2, padx=(8, 0))
 
         sidebar = ttk.Frame(root, width=330)
         sidebar.grid(row=1, column=0, sticky="nsw", padx=(0, 12))
@@ -376,7 +387,7 @@ class DrawbotApp(tk.Tk):
             self.events.put(("error", str(exc)))
 
     def draw_selected(self) -> None:
-        if self.draw_active:
+        if self.draw_active or self.update_installing:
             return
         if not self.can_draw:
             messagebox.showinfo(
@@ -546,6 +557,58 @@ class DrawbotApp(tk.Tk):
         self.status_var.set(text)
         self.progress_var.set("Working...")
 
+    def _check_for_updates(self, manual: bool = False) -> None:
+        manager = self.update_manager
+        if manager is None or self.update_button.instate(["disabled"]):
+            return
+        self.update_button.configure(text="Checking for Updates…", state=tk.DISABLED)
+
+        def check() -> None:
+            try:
+                self.events.put(("update_checked", (manual, manager.check_for_updates())))
+            except Exception:
+                self.events.put(("update_failed", manual))
+
+        threading.Thread(target=check, daemon=True).start()
+
+    def _offer_update(self, manual: bool, update: UpdateInfo | None) -> None:
+        self.update_button.configure(text="Check for Updates", state=tk.NORMAL)
+        if update is None:
+            if manual:
+                self.status_var.set("STS2 Drawbot is up to date.")
+            return
+        if self.draw_active:
+            self.update_button.configure(text="Update Available")
+            return
+        version = update.TargetFullRelease.Version
+        if not messagebox.askokcancel(
+            "Update Available", f"Install STS2 Drawbot v{version} and restart?", parent=self
+        ):
+            return
+
+        self.update_installing = True
+        self.update_button.configure(text="Downloading Update…", state=tk.DISABLED)
+        self.draw_button.configure(state=tk.DISABLED)
+        manager = self.update_manager
+
+        def download() -> None:
+            try:
+                manager.download_updates(update)
+                self.events.put(("update_downloaded", update))
+            except Exception:
+                self.events.put(("update_failed", True))
+
+        threading.Thread(target=download, daemon=True).start()
+
+    def _update_failed(self, show_status: bool) -> None:
+        if self.update_installing:
+            self.update_installing = False
+            self.draw_button.configure(state=tk.NORMAL)
+            self.status_var.set("Could not install the update. Try again.")
+        elif show_status:
+            self.status_var.set("Could not check for updates. Try again.")
+        self.update_button.configure(text="Check for Updates", state=tk.NORMAL)
+
     def _poll_events(self) -> None:
         try:
             while True:
@@ -594,6 +657,18 @@ class DrawbotApp(tk.Tk):
                     self.stop_button.grid_remove()
                     self.progress_var.set("")
                     self.status_var.set(str(payload))
+                elif event == "update_checked":
+                    self._offer_update(*payload)
+                elif event == "update_downloaded":
+                    try:
+                        self.update_manager.wait_exit_then_apply_updates(payload)
+                    except Exception:
+                        self._update_failed(True)
+                    else:
+                        self.destroy()
+                        return
+                elif event == "update_failed":
+                    self._update_failed(bool(payload))
                 elif event == "error":
                     if isinstance(payload, tuple):
                         generation, text = payload

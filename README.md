@@ -28,6 +28,14 @@ The GUI search and preview workflow is cross-platform. The GUI Draw button is cu
 
 ## Install
 
+### Windows executable
+
+Get the Windows Setup EXE or Portable ZIP from the [latest release](https://github.com/RejectKid/sts2-drawbot/releases/latest). Run the Setup EXE to install Drawbot, or extract the entire Portable ZIP before launching `STS2 Drawbot.exe`.
+
+Both versions check for updates at startup and offer to install and restart when an update is available. You can also select **Check for Updates** in the app. Downloads and previews for both versions are saved in `%LOCALAPPDATA%\STS2 Drawbot`.
+
+### Run from source
+
 Windows:
 
 ```powershell

@@ -4,9 +4,19 @@ on:
   push:
     tags:
       - "*.*.*"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/release.yml"
+      - "requirements.txt"
+      - "src/**"
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  VELOPACK_VERSION: "1.2.161"
 
 jobs:
   build-release:
@@ -28,7 +38,52 @@ jobs:
           python -m py_compile src/sts2_drawbot.py src/sts2_gui.py
           python src/sts2_drawbot.py --prompt "simple star"
 
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build Windows executable and installer
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME -replace '^v', '' } else { '0.0.1' }
+          python -m pip install "velopack==$env:VELOPACK_VERSION" "pyinstaller==6.22.3"
+          dotnet tool install vpk --version $env:VELOPACK_VERSION --tool-path ./.tools
+          python -m PyInstaller --noconfirm --onedir --windowed --name STS2Drawbot --distpath artifacts/app src/sts2_windows.py
+          $app = (Resolve-Path artifacts/app/STS2Drawbot).Path
+          $hook = Start-Process (Join-Path $app 'STS2Drawbot.exe') -ArgumentList '--veloapp-install', $version -WorkingDirectory $app -WindowStyle Hidden -PassThru
+          if (-not $hook.WaitForExit(30000)) {
+            Stop-Process -Id $hook.Id
+            throw 'The Windows executable did not exit after the Velopack install hook.'
+          }
+          if ($hook.ExitCode -ne 0) { throw "The Velopack install hook exited with code $($hook.ExitCode)." }
+          ./.tools/vpk '[win]' --skip-updates pack --packId STS2Drawbot --packTitle 'STS2 Drawbot' --packVersion $version --packDir artifacts/app/STS2Drawbot --mainExe STS2Drawbot.exe --runtime win-x64 --channel win-x64 --outputDir artifacts/updates
+
+          $feed = Get-Content artifacts/updates/releases.win-x64.json -Raw | ConvertFrom-Json
+          $full = @($feed.Assets | Where-Object { $_.Type -eq 'Full' -and $_.Version -eq $version })
+          if ($full.Count -ne 1) { throw "Expected one full update package for $version." }
+          $package = Get-Item -LiteralPath (Join-Path 'artifacts/updates' $full[0].FileName)
+          if ($package.Length -ne $full[0].Size -or (Get-FileHash -LiteralPath $package.FullName).Hash -ne $full[0].SHA256) {
+            throw 'The package does not match its update feed.'
+          }
+          if (-not (Get-ChildItem artifacts/updates/*-Setup.exe) -or -not (Get-ChildItem artifacts/updates/*-Portable.zip)) {
+            throw 'The installer or portable app is missing.'
+          }
+
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-updater
+          path: |
+            artifacts/updates/*-Setup.exe
+            artifacts/updates/*-Portable.zip
+            artifacts/updates/releases.win-x64.json
+            artifacts/updates/*-full.nupkg
+          if-no-files-found: error
+
       - name: Stage packages
+        if: github.ref_type == 'tag'
         shell: pwsh
         run: |
           $platforms = @(
@@ -49,17 +104,44 @@ jobs:
           }
 
       - name: Zip packages
+        if: github.ref_type == 'tag'
         shell: pwsh
         run: |
           Compress-Archive -Path artifacts/STS2Drawbot-win-x64/* -DestinationPath STS2Drawbot-win-x64.zip
           Compress-Archive -Path artifacts/STS2Drawbot-linux-x64/* -DestinationPath STS2Drawbot-linux-x64.zip
           Compress-Archive -Path artifacts/STS2Drawbot-osx-universal/* -DestinationPath STS2Drawbot-osx-universal.zip
 
-      - name: Create GitHub Release
+      - name: Upload ZIP packages
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: script-packages
+          path: STS2Drawbot-*.zip
+          if-no-files-found: error
+
+  publish-release:
+    if: github.ref_type == 'tag'
+    needs: build-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create draft release with all assets
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            STS2Drawbot-win-x64.zip
-            STS2Drawbot-linux-x64.zip
-            STS2Drawbot-osx-universal.zip
+          files: release-assets/*
+          fail_on_unmatched_files: true
+          draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
