@@ -9,11 +9,12 @@ It is built for quick in-game doodles: preview first, then draw only when you ad
 - Simple prompt interface: `--prompt "simple star" --draw`
 - Built-in vector doodles for common shapes: star, heart, circle, triangle, square, arrow, smiley, poop
 - Image search through Openverse, DuckDuckGo Images, optional Google Custom Search, and Wikimedia Commons
-- Sketch-style extraction for shaded drawings and grayscale illustrations
+- OpenCV sketch extraction for shaded drawings and grayscale illustrations
 - Longer intentional strokes for cleaner in-game output
 - Mouse-anchor placement: the drawing starts where your cursor is after the countdown
 - Safe scaling/clamping to keep drawings inside the Slay the Spire 2 map-paper area
-- Emergency stop with `Esc` or the PyAutoGUI top-left mouse failsafe
+- Press `Esc` on Windows to pause and resume from the last point when ready
+- Emergency stop with the PyAutoGUI top-left mouse failsafe
 
 ## Requirements
 
@@ -77,6 +78,8 @@ The GUI lets you:
 - choose trace mode
 - draw the selected preview into Slay the Spire 2
 
+While drawing on Windows, press **Esc** to pause. Click **Resume Drawing**, then switch back to the game during the countdown. You can leave the cursor anywhere. Drawbot moves it to the last point it drew and continues from there. Click **Stop** to end the paused drawing.
+
 On non-Windows systems, the Draw button is disabled and the GUI acts as a candidate/preview workbench.
 
 ### Screenshots
@@ -109,7 +112,7 @@ On macOS/Linux, keep Slay the Spire 2 visible and move your mouse to the first l
 
 When the countdown starts, move your mouse to where the first line should begin. The tool scales the full drawing into the safe map-paper area; if the mouse anchor would push part of the drawing off the paper, it clamps the drawing back inside the safe area.
 
-Press `Esc` to stop while drawing on Windows. On any platform, moving the mouse to the top-left corner of the screen aborts; Ctrl+C also stops from the terminal.
+Press `Esc` to pause while drawing on Windows. Press Enter in the terminal and return to the same map canvas during the countdown to pick up where you left off. On any platform, move the mouse to the top-left corner of the screen or press Ctrl+C in the terminal to stop drawing.
 
 ## Examples
 
@@ -144,7 +147,7 @@ Useful advanced options:
 - `--area X,Y,W,H`: manually set the safe drawing rectangle
 - `--fit-padding N`: keep more or less space from the safe-area edges
 - `--draw-scale 0.55`: shrink the drawing inside the safe area
-- `--abort-key f9`: change the stop hotkey
+- `--abort-key f9`: change the Windows pause hotkey
 - `--input-backend pyautogui`: force the cross-platform mouse backend
 - `--center-in-window`: center the drawing in the target canvas instead of starting at the mouse
 - `--mode sketch`: force sketch extraction for shaded drawings

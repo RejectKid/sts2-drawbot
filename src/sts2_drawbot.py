@@ -12,7 +12,7 @@ import urllib.parse
 import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 
 @dataclasses.dataclass(frozen=True)
@@ -37,6 +37,10 @@ class DrawTransform:
 
 
 Stroke = list[Point]
+
+
+class DrawingPaused(KeyboardInterrupt):
+    """The drawing hotkey was pressed."""
 
 STOP_QUERY_WORDS = {
     "a", "an", "and", "art", "black", "by", "clip", "coloring", "drawing",
@@ -67,6 +71,10 @@ def ensure_runtime_imports(include_automation: bool = False):
         import ddgs  # noqa: F401
     except Exception:
         missing.append("ddgs")
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        missing.append("opencv-python-headless")
     if include_automation:
         try:
             import pyautogui  # noqa: F401
@@ -785,10 +793,10 @@ def image_to_strokes(
         is_ink = lambda value: value >= threshold
         trace_kind = "edges"
     elif mode == "sketch":
-        working, threshold = build_sketch_edge_image(img, threshold)
-        is_ink = lambda value: value >= threshold
+        working = build_sketch_edge_image(img)
+        is_ink = bool
         trace_kind = "sketch"
-        print(f"Trace mode: sketch edges, threshold {threshold}")
+        print("Trace mode: Canny sketch edges")
     elif mode == "dark":
         working, threshold = build_dark_line_image(img, threshold)
         is_ink = lambda value: value <= threshold
@@ -807,10 +815,10 @@ def image_to_strokes(
             trace_kind = "dark"
             print(f"Trace mode: dark lines, threshold {threshold}")
         else:
-            working, threshold = build_sketch_edge_image(img, threshold)
-            is_ink = lambda value: value >= threshold
+            working = build_sketch_edge_image(img)
+            is_ink = bool
             trace_kind = "sketch"
-            print(f"Trace mode: sketch edges, threshold {threshold}")
+            print("Trace mode: Canny sketch edges")
 
     width, height = working.size
     pixels = working.load()
@@ -948,23 +956,19 @@ def otsu_threshold(values: list[int]) -> int:
     return best_threshold
 
 
-def build_sketch_edge_image(img, fallback_threshold: int):
-    from PIL import ImageChops, ImageFilter, ImageOps
+def build_sketch_edge_image(img):
+    import cv2
+    import numpy as np
+    from PIL import Image
 
-    smoothed = ImageOps.autocontrast(img).filter(ImageFilter.GaussianBlur(radius=1.15))
-    tonal = smoothed.point(lambda value: int(round(value / 32) * 32))
-    edges = ImageChops.lighter(
-        smoothed.filter(ImageFilter.FIND_EDGES),
-        tonal.filter(ImageFilter.FIND_EDGES),
-    )
-    edges = ImageOps.autocontrast(edges.filter(ImageFilter.SMOOTH_MORE))
-    values = sorted(image_values(edges))
-    if not values:
-        return edges, fallback_threshold
-    # Keep the strongest edge pixels. This behaves better on shaded portraits than a fixed threshold.
-    index = int(len(values) * 0.855)
-    threshold = max(54, min(180, values[index]))
-    return edges, threshold
+    smoothed = cv2.bilateralFilter(np.asarray(img), d=7, sigmaColor=30, sigmaSpace=3)
+    gradient_x = cv2.Sobel(smoothed, cv2.CV_32F, 1, 0)
+    gradient_y = cv2.Sobel(smoothed, cv2.CV_32F, 0, 1)
+    gradient_magnitude = cv2.magnitude(gradient_x, gradient_y)
+    # Bound the adaptive threshold so flat areas stay quiet and strong edges stay traceable.
+    high_threshold = clamp(float(np.percentile(gradient_magnitude, 85)), 40, 200)
+    edges = cv2.Canny(smoothed, high_threshold * 0.4, high_threshold, L2gradient=True)
+    return Image.fromarray(edges)
 
 
 def image_values(img) -> list[int]:
@@ -1444,6 +1448,7 @@ def draw_strokes(
     anchor_target: Point | None,
     fit_padding: int,
     draw_scale: float,
+    on_pause: Callable[[], None] | None = None,
 ) -> None:
     abort_check = make_abort_checker(abort_key)
     stroke_list = list(strokes)
@@ -1456,6 +1461,7 @@ def draw_strokes(
             speed=speed,
             pause=pause,
             abort_check=abort_check,
+            on_pause=on_pause,
         )
     else:
         draw_strokes_pyautogui(
@@ -1464,6 +1470,7 @@ def draw_strokes(
             speed=speed,
             pause=pause,
             abort_check=abort_check,
+            on_pause=on_pause,
         )
 
 
@@ -1504,9 +1511,41 @@ def make_abort_checker(abort_key: str):
 
     def check() -> None:
         if win32api.GetAsyncKeyState(key_code) & 0x8000:
-            raise KeyboardInterrupt(f"Aborted by {abort_key.upper()}.")
+            raise DrawingPaused(f"Paused by {abort_key.upper()}.")
 
     return check
+
+
+def draw_mapped_paths(
+    strokes: Iterable[Stroke],
+    transform: DrawTransform,
+    pause: float,
+    abort_check: Callable[[], None],
+    on_pause: Callable[[], None] | None,
+    start_stroke: Callable[[Point], None],
+    draw_to: Callable[[Point], None],
+    end_stroke: Callable[[], None],
+) -> None:
+    for stroke in strokes:
+        mapped = map_stroke(stroke, transform)
+        next_point = 1
+        while next_point < len(mapped):
+            try:
+                abort_check()
+                start_stroke(mapped[next_point - 1])
+                try:
+                    while next_point < len(mapped):
+                        abort_check()
+                        draw_to(mapped[next_point])
+                        next_point += 1
+                finally:
+                    end_stroke()
+            except DrawingPaused:
+                if on_pause is None:
+                    raise
+                on_pause()
+        if len(mapped) >= 2 and pause:
+            time.sleep(pause)
 
 
 def draw_strokes_pyautogui(
@@ -1515,29 +1554,24 @@ def draw_strokes_pyautogui(
     speed: float,
     pause: float,
     abort_check,
+    on_pause: Callable[[], None] | None = None,
 ) -> None:
     import pyautogui
 
     pyautogui.FAILSAFE = True
     pyautogui.PAUSE = 0
 
-    for stroke in strokes:
-        abort_check()
-        if len(stroke) < 2:
-            continue
-        mapped = map_stroke(stroke, transform)
-        if len(mapped) < 2:
-            continue
-        pyautogui.moveTo(mapped[0].x, mapped[0].y, duration=0)
+    def start_stroke(point: Point) -> None:
+        pyautogui.moveTo(point.x, point.y, duration=0)
         pyautogui.mouseDown(button="right")
-        try:
-            for point in mapped[1:]:
-                abort_check()
-                pyautogui.dragTo(point.x, point.y, duration=speed, button="right")
-        finally:
-            pyautogui.mouseUp(button="right")
-        if pause:
-            time.sleep(pause)
+
+    def draw_to(point: Point) -> None:
+        pyautogui.dragTo(point.x, point.y, duration=speed, button="right")
+
+    def end_stroke() -> None:
+        pyautogui.mouseUp(button="right")
+
+    draw_mapped_paths(strokes, transform, pause, abort_check, on_pause, start_stroke, draw_to, end_stroke)
 
 
 def draw_strokes_win32(
@@ -1546,6 +1580,7 @@ def draw_strokes_win32(
     speed: float,
     pause: float,
     abort_check,
+    on_pause: Callable[[], None] | None = None,
 ) -> None:
     import pyautogui
     import win32api
@@ -1554,30 +1589,24 @@ def draw_strokes_win32(
     pyautogui.FAILSAFE = True
     fail_safe_check = getattr(pyautogui, "failSafeCheck", None) or getattr(pyautogui, "_failSafeCheck", None)
 
-    for stroke in strokes:
-        abort_check()
-        if len(stroke) < 2:
-            continue
-        mapped = map_stroke(stroke, transform)
-        if len(mapped) < 2:
-            continue
+    def start_stroke(point: Point) -> None:
         if fail_safe_check:
             fail_safe_check()
-        win32api.SetCursorPos((mapped[0].x, mapped[0].y))
+        win32api.SetCursorPos((point.x, point.y))
         time.sleep(0.01)
         win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
-        try:
-            for point in mapped[1:]:
-                abort_check()
-                if fail_safe_check:
-                    fail_safe_check()
-                win32api.SetCursorPos((point.x, point.y))
-                if speed:
-                    time.sleep(speed)
-        finally:
-            win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
-        if pause:
-            time.sleep(pause)
+
+    def draw_to(point: Point) -> None:
+        if fail_safe_check:
+            fail_safe_check()
+        win32api.SetCursorPos((point.x, point.y))
+        if speed:
+            time.sleep(speed)
+
+    def end_stroke() -> None:
+        win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+
+    draw_mapped_paths(strokes, transform, pause, abort_check, on_pause, start_stroke, draw_to, end_stroke)
 
 
 def print_mouse_pos() -> None:
@@ -1627,7 +1656,7 @@ def build_parser(show_advanced: bool = False) -> argparse.ArgumentParser:
     parser.add_argument("--speed", type=float, default=0.01, help=option_help("Seconds per right-drag segment.", show_advanced))
     parser.add_argument("--pause", type=float, default=0.01, help=option_help("Seconds between strokes.", show_advanced))
     parser.add_argument("--input-backend", choices=["auto", "win32", "pyautogui"], default="auto", help=option_help("Mouse input backend.", show_advanced))
-    parser.add_argument("--abort-key", default="esc", help=option_help("Hotkey to stop drawing: esc, f8, f9, f10, f12, or pause.", show_advanced))
+    parser.add_argument("--abort-key", default="esc", help=option_help("Windows hotkey to pause drawing: esc, f8, f9, f10, f12, or pause.", show_advanced))
     parser.add_argument("--center-in-window", action="store_true", help=option_help("Use the old behavior: center the drawing in the target canvas instead of starting at the mouse.", show_advanced))
     parser.add_argument("--fit-padding", type=int, default=35, help=option_help("Pixels to keep clear inside the safe drawing area.", show_advanced))
     parser.add_argument("--draw-scale", type=float, default=0.55, help=option_help("Fraction of the safe canvas to fill while drawing, from 0.1 to 1.0.", show_advanced))
@@ -1716,7 +1745,7 @@ def main() -> int:
     else:
         print("Put your mouse where the first line should start.")
     if is_windows():
-        print(f"Press {args.abort_key.upper()} or move mouse to the top-left screen corner to abort.")
+        print(f"Press {args.abort_key.upper()} to pause. Move mouse to the top-left screen corner to abort.")
     else:
         print("Use Ctrl+C or move mouse to the top-left screen corner to abort.")
     for i in range(args.countdown, 0, -1):
@@ -1735,6 +1764,16 @@ def main() -> int:
         anchor_target = Point(pos.x, pos.y)
         print(f"Starting at mouse: {anchor_target.x},{anchor_target.y}")
 
+    def resume_from_terminal() -> None:
+        try:
+            input("Drawing paused. Press Enter to resume or Ctrl+C to stop: ")
+        except EOFError:
+            raise KeyboardInterrupt from None
+        print("Return to the same map canvas.")
+        for remaining in range(max(1, args.countdown), 0, -1):
+            print(f"Resuming in {remaining}...")
+            time.sleep(1)
+
     draw_strokes(
         strokes,
         source_size,
@@ -1746,6 +1785,7 @@ def main() -> int:
         anchor_target=anchor_target,
         fit_padding=args.fit_padding,
         draw_scale=args.draw_scale,
+        on_pause=resume_from_terminal,
     )
     print("Done.")
     return 0
